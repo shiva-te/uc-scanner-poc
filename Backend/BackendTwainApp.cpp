@@ -260,61 +260,58 @@ bool setCapability(TW_UINT16 cap, TW_UINT16 valueType, TW_UINT32 value) {
 
 // ---------- In-Memory Scan Function ----------
 // Modified to include an out parameter for error logs for end-to-end tracing.
-
 bool performScan(string &base64Data, int dpiValue, string &errorLog) {
-    logJson(LL_INFO, "performScan started with DPI=" + to_string(dpiValue), __FILE__, __LINE__);
-    
-    bool bSuccess = false;  // Moved up
-    TW_UINT16 rc = 0;       // Moved up
-    bool transferReady = false;  // Moved before cleanup label
+    logJson(LL_INFO, "performScan started with DPI=" + to_string(dpiValue), __FILE__, __LINE__);    
+    bool bSuccess = false;
+    TW_UINT16 rc = 0;
+    bool transferReady = false;
     DWORD startTime = GetTickCount();
     TW_IMAGEINFO imageInfo = {0};
-
-    if ((rc = pDSMEntry(&appID, nullptr, DG_CONTROL, DAT_IDENTITY, MSG_OPENDS, &sourceID)) != TWRC_SUCCESS) {
-        errorLog = logJson(LL_ERROR, "OpenDS failed: " + twainReturnCodeMap[rc], __FILE__, __LINE__);
-         // Brother-specific reset
-         string currentName(sourceID.ProductName);
-          transform(currentName.begin(), currentName.end(), currentName.begin(), ::tolower);
-        if (currentName.find("-Brother") != string::npos) {
-            logJson(LL_INFO, "Attempting Brother hard reset", __FILE__, __LINE__);
-            cleanupTwain(true);
-            Sleep(3000);  // Extended cooldown
-            if (!initializeTwain()) return false;
-            
-            // Retry once
-            rc = pDSMEntry(&appID, nullptr, DG_CONTROL, DAT_IDENTITY, MSG_OPENDS, &sourceID);
-            if (rc != TWRC_SUCCESS) {
-                errorLog = logJson(LL_ERROR, "OpenDS retry failed: " + twainReturnCodeMap[rc], __FILE__, __LINE__);
-                if (!initializeTwain()) {
-                    logJson(LL_ERROR, "TWAIN reinitialization failed", __FILE__, __LINE__);
-                }
-                return false;
-            }
-        } else {
-            cleanupTwain(true);
-            if (!initializeTwain()) {
-                logJson(LL_ERROR, "TWAIN reinitialization failed", __FILE__, __LINE__);
-            }
-            return false;
-        }
-    }
-
-    setCapability(CAP_INDICATORS, TWTY_BOOL, FALSE);
-    setCapability(ICAP_PIXELTYPE, TWTY_UINT16, TWPT_RGB);
-    setCapability(ICAP_XRESOLUTION, TWTY_UINT32, dpiValue);
-    setCapability(ICAP_YRESOLUTION, TWTY_UINT32, dpiValue);
-    setCapability(CAP_FEEDERENABLED, TWTY_BOOL, FALSE);
+  
+    // Declare variables used in cleanup at the top
+    TW_MEMREF hDib = nullptr;
+    TW_USERINTERFACE ui = {0};
 
     string scannerNameLower(sourceID.ProductName);
     transform(scannerNameLower.begin(), scannerNameLower.end(), scannerNameLower.begin(), ::tolower);
-    if (scannerNameLower.find("epson") != string::npos) {
-        logJson(LL_INFO, "Applying Epson-specific settings", __FILE__, __LINE__);
-        setCapability(ICAP_UNITS, TWTY_UINT16, TWUN_PIXELS);
-        setCapability(ICAP_AUTOMATICCOLORENABLED, TWTY_BOOL, TRUE);
-        setCapability(ICAP_PLANARCHUNKY, TWTY_UINT16, TWPC_CHUNKY);
+
+    // 1. Scanner Initialization with Retry Logic
+    if ((rc = pDSMEntry(&appID, nullptr, DG_CONTROL, DAT_IDENTITY, MSG_OPENDS, &sourceID)) != TWRC_SUCCESS) {
+        errorLog = logJson(LL_ERROR, "OpenDS failed: " + twainReturnCodeMap[rc], __FILE__, __LINE__);
+        cleanupTwain(true);
+        Sleep(3000);
+        if (!initializeTwain())
+            return false;
+        rc = pDSMEntry(&appID, nullptr, DG_CONTROL, DAT_IDENTITY, MSG_OPENDS, &sourceID);
+        if (rc != TWRC_SUCCESS)
+            return false;
     }
 
-    TW_USERINTERFACE ui = {0};
+    // 2. Enhanced Capability Setting
+    vector<pair<TW_UINT16, pair<TW_UINT16, TW_UINT32>>> capabilities = {
+        {CAP_INDICATORS,         {TWTY_BOOL,  FALSE}},
+        {ICAP_PIXELTYPE,         {TWTY_UINT16, TWPT_RGB}},
+        {ICAP_XRESOLUTION,       {TWTY_UINT32, static_cast<TW_UINT32>(dpiValue)}},
+        {ICAP_YRESOLUTION,       {TWTY_UINT32, static_cast<TW_UINT32>(dpiValue)}},
+        {CAP_FEEDERENABLED,      {TWTY_BOOL,  FALSE}}
+    };
+
+    if (scannerNameLower.find("epson") != string::npos) {
+        capabilities.insert(capabilities.end(), {
+            {ICAP_UNITS,                 {TWTY_UINT16, TWUN_PIXELS}},
+            {ICAP_AUTOMATICCOLORENABLED, {TWTY_BOOL,   TRUE}},
+            {ICAP_PLANARCHUNKY,          {TWTY_UINT16, TWPC_CHUNKY}},
+            {ICAP_AUTOBRIGHT,            {TWTY_BOOL,   FALSE}}
+        });
+    }
+
+    for (const auto &cap : capabilities) {
+        if (!setCapability(cap.first, cap.second.first, cap.second.second)) {
+            logJson(LL_WARN, "Failed to set capability: " + to_string(cap.first), __FILE__, __LINE__);
+        }
+    }
+
+    // 3. Transfer Ready Handling with Epson Workaround
     ui.ShowUI = FALSE;
     if ((rc = pDSMEntry(&appID, &sourceID, DG_CONTROL, DAT_USERINTERFACE, MSG_ENABLEDS, &ui)) != TWRC_SUCCESS) {
         errorLog = logJson(LL_ERROR, "EnableDS failed: " + twainReturnCodeMap[rc], __FILE__, __LINE__);
@@ -327,8 +324,17 @@ bool performScan(string &base64Data, int dpiValue, string &errorLog) {
             TW_EVENT twEvent = {0};
             twEvent.pEvent = (TW_MEMREF)&msg;
             rc = pDSMEntry(&appID, &sourceID, DG_CONTROL, DAT_EVENT, MSG_PROCESSEVENT, &twEvent);
-            
             if (twEvent.TWMessage == MSG_XFERREADY) {
+                // Epson-specific transfer validation
+                if (scannerNameLower.find("epson") != string::npos) {
+                    TW_PENDINGXFERS pending = {0};
+                    pDSMEntry(&appID, &sourceID, DG_CONTROL, DAT_PENDINGXFERS, MSG_GET, &pending);
+                    if (pending.Count == 0) {
+                        logJson(LL_WARN, "Ignoring premature XFERREADY from Epson", __FILE__, __LINE__);
+                        continue;
+                    }
+                    Sleep(500); // Additional delay for Epson to finish scanning
+                }
                 transferReady = true;
                 break;
             }
@@ -342,65 +348,110 @@ bool performScan(string &base64Data, int dpiValue, string &errorLog) {
         goto cleanup;
     }
 
-    if (pDSMEntry(&appID, &sourceID, DG_IMAGE, DAT_IMAGEINFO, MSG_GET, &imageInfo) == TWRC_SUCCESS) {
-        TW_MEMREF hDib = nullptr;
-        rc = pDSMEntry(&appID, &sourceID, DG_IMAGE, DAT_IMAGENATIVEXFER, MSG_GET, &hDib);
-        
-        if (rc == TWRC_XFERDONE && hDib) {
-            LPVOID pDib = GlobalLock(hDib);
-            if (pDib) {
-                BITMAPINFO *pBmi = (BITMAPINFO *)pDib;
-                void *pBits = (BYTE *)pDib + pBmi->bmiHeader.biSize + 
-                            (pBmi->bmiHeader.biClrUsed * sizeof(RGBQUAD));
-                Bitmap *pBitmap = new Bitmap(pBmi, pBits);
-                GlobalUnlock(hDib);
+    // 4. Image Transfer Handling with Fallback
+    rc = pDSMEntry(&appID, &sourceID, DG_IMAGE, DAT_IMAGENATIVEXFER, MSG_GET, &hDib);
 
-                if (pBitmap) {
-                    IStream *pStream = nullptr;
-                    if (SUCCEEDED(CreateStreamOnHGlobal(NULL, TRUE, &pStream))) {
-                        CLSID jpegClsid;
-                        if (GetEncoderClsid(L"image/jpeg", &jpegClsid) != -1) {
-                            if (SUCCEEDED(pBitmap->Save(pStream, &jpegClsid, NULL))) {
-                                STATSTG statstg;
-                                if (SUCCEEDED(pStream->Stat(&statstg, STATFLAG_DEFAULT))) {
-                                    HGLOBAL hMem = NULL;
-                                    if (SUCCEEDED(GetHGlobalFromStream(pStream, &hMem))) {
-                                        LPVOID pImageData = GlobalLock(hMem);
-                                        if (pImageData) {
-                                            string imageData((char *)pImageData, statstg.cbSize.LowPart);
-                                            base64Data = base64_encode(reinterpret_cast<const unsigned char *>(imageData.data()), imageData.size());
-                                            GlobalUnlock(hMem);
-                                            bSuccess = true;
-                                        }
+    if (rc == TWRC_XFERDONE && hDib) {
+        LPVOID pDib = GlobalLock(hDib);
+        if (pDib) {
+            BITMAPINFO *pBmi = (BITMAPINFO *)pDib;
+            // Validate image dimensions
+            if (pBmi->bmiHeader.biWidth <= 0 || pBmi->bmiHeader.biHeight <= 0) {
+                logJson(LL_ERROR, "Invalid image dimensions received", __FILE__, __LINE__);
+                GlobalUnlock(hDib);
+                GlobalFree(hDib);
+                goto cleanup;
+            }
+            void *pBits = (BYTE *)pDib + pBmi->bmiHeader.biSize +
+                          (pBmi->bmiHeader.biClrUsed * sizeof(RGBQUAD));
+
+            // 5. Bitmap Conversion for Epson or other devices
+            Bitmap* pBitmap = nullptr;
+            try {
+                pBitmap = new Bitmap(pBmi, pBits);
+                if (pBitmap->GetLastStatus() != Ok) {
+                    throw runtime_error("Bitmap creation failed");
+                }
+                // Convert to 24bpp RGB if needed
+                if (pBitmap->GetPixelFormat() != PixelFormat24bppRGB) {
+                    Bitmap* converted = new Bitmap(pBitmap->GetWidth(), pBitmap->GetHeight(), PixelFormat24bppRGB);
+                    Graphics g(converted);
+                    g.DrawImage(pBitmap, 0, 0, pBitmap->GetWidth(), pBitmap->GetHeight());
+                    delete pBitmap;
+                    pBitmap = converted;
+                }
+
+                IStream *pStream = nullptr;
+                if (SUCCEEDED(CreateStreamOnHGlobal(NULL, TRUE, &pStream))) {
+                    CLSID jpegClsid;
+                    if (GetEncoderClsid(L"image/jpeg", &jpegClsid) != -1) {
+                        if (SUCCEEDED(pBitmap->Save(pStream, &jpegClsid, NULL))) {
+                            STATSTG statstg;
+                            if (SUCCEEDED(pStream->Stat(&statstg, STATFLAG_DEFAULT))) {
+                                HGLOBAL hMem = NULL;
+                                if (SUCCEEDED(GetHGlobalFromStream(pStream, &hMem))) {
+                                    LPVOID pImageData = GlobalLock(hMem);
+                                    if (pImageData) {
+                                        string imageData((char *)pImageData, statstg.cbSize.LowPart);
+                                        base64Data = base64_encode(reinterpret_cast<const unsigned char *>(imageData.data()),
+                                                                   imageData.size());
+                                        GlobalUnlock(hMem);
+                                        bSuccess = true;
                                     }
                                 }
                             }
                         }
-                        pStream->Release();
                     }
-                    delete pBitmap;
+                    pStream->Release();
                 }
+                delete pBitmap;
+            } catch (...) {
+                logJson(LL_ERROR, "Bitmap processing failed", __FILE__, __LINE__);
+                if (pBitmap)
+                    delete pBitmap;
+                GlobalUnlock(hDib);
+                GlobalFree(hDib);
+                goto cleanup;
             }
             GlobalUnlock(hDib);
+            GlobalFree(hDib);
         }
-        pDSMEntry(&appID, &sourceID, DG_IMAGE, DAT_IMAGENATIVEXFER, MSG_ENDXFER, NULL);
+    } else {
+        // 6. Memory Transfer Fallback for devices that do not support native transfer
+        TW_IMAGEMEMXFER memXfer = {0};
+        memXfer.Compression = static_cast<TW_UINT16>(TWON_DONTCARE32); // Cast to avoid overflow warning
+        rc = pDSMEntry(&appID, &sourceID, DG_IMAGE, DAT_IMAGEMEMXFER, MSG_GET, &memXfer);
+        if (rc == TWRC_XFERDONE && memXfer.BytesWritten > 0) {
+            try {
+                string imageData((char*)memXfer.Memory.TheMem, memXfer.BytesWritten);
+                base64Data = base64_encode(reinterpret_cast<const unsigned char*>(imageData.data()),
+                                           imageData.size());
+                bSuccess = true;
+            } catch (...) {
+                logJson(LL_ERROR, "Memory transfer processing failed", __FILE__, __LINE__);
+            }
+            GlobalFree(memXfer.Memory.TheMem);
+        }
     }
 
 cleanup:
-    TW_PENDINGXFERS pending = {0};
-    pDSMEntry(&appID, &sourceID, DG_CONTROL, DAT_PENDINGXFERS, MSG_RESET, &pending);
-    pDSMEntry(&appID, &sourceID, DG_CONTROL, DAT_USERINTERFACE, MSG_DISABLEDS, &ui);
-    pDSMEntry(&appID, &sourceID, DG_CONTROL, DAT_IDENTITY, MSG_CLOSEDS, &sourceID);
-    
+    {
+        TW_PENDINGXFERS pending = {0};
+        pDSMEntry(&appID, &sourceID, DG_CONTROL, DAT_PENDINGXFERS, MSG_RESET, &pending);
+        pDSMEntry(&appID, &sourceID, DG_CONTROL, DAT_USERINTERFACE, MSG_DISABLEDS, &ui);
+        pDSMEntry(&appID, &sourceID, DG_CONTROL, DAT_IDENTITY, MSG_CLOSEDS, &sourceID);
+    }
+
     cleanupTwain(true);
     Sleep(500);
-    
+
     if (!initializeTwain()) {
         logJson(LL_ERROR, "TWAIN reinitialization failed", __FILE__, __LINE__);
     }
 
     return bSuccess;
 }
+
 
 
 void cleanupTwain(bool fullCleanup = false) {
@@ -679,3 +730,4 @@ int main() {
     SymCleanup(GetCurrentProcess());
     return 0;
 }
+
