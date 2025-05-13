@@ -16,6 +16,8 @@
 #include <cstdlib>
 #include <chrono>
 #include <dbghelp.h>
+#include <shlwapi.h>
+#include <shlobj.h>
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "dbghelp.lib")
@@ -26,6 +28,9 @@
 
 using namespace std;
 using namespace Gdiplus;
+
+std::string dllPath = ".\\dlls\\twain32\\TWAINDSM.dll";
+std::string logFilePath = "scan.log";
 
 // Logging levels
 enum LogLevel { LL_INFO, LL_WARN, LL_ERROR, LL_DEBUG };
@@ -102,7 +107,7 @@ string logJson(LogLevel level, const std::string &msg, const std::string &file =
         oss << ", \"stack\": \"" << stack << "\"";
     }
     oss << "}";
-    std::ofstream logFile("twain-helper.log", std::ios::app);
+    std::ofstream logFile(logFilePath, std::ios::app);
     if (logFile.is_open()) {
         logFile << oss.str() << std::endl;
         logFile.close();
@@ -193,15 +198,6 @@ HINSTANCE hTwainDLL = nullptr;
 pDSM_Entry pDSMEntry = nullptr;
 TW_IDENTITY appID;
 TW_IDENTITY sourceID;
-
-void logMessage(const string &message) {
-    ofstream logFile("twain-helper.log", ios::app);
-    if (logFile.is_open()) {
-        logFile << message << endl;
-        logFile.close();
-    }
-    cout << message << endl;
-}
 
 // ---------- Base64 Encoding Function ----------
 static const string base64_chars =
@@ -484,7 +480,7 @@ bool initializeTwain() {
             to_string(reinterpret_cast<uintptr_t>(g_hHiddenWnd)), __FILE__, __LINE__);
     }
 
-    hTwainDLL = LoadLibraryA(".\\dlls\\twain32\\TWAINDSM.dll");
+    hTwainDLL = LoadLibraryA(dllPath.c_str());
     if (!hTwainDLL) {
         logJson(LL_ERROR, "Failed to load TWAIN DSM", __FILE__, __LINE__);
         return false;
@@ -669,7 +665,48 @@ bool processClient(HANDLE hPipe) {
     return exitServer;
 }
 
-int main() {
+int main(int argc, char* argv[]) {
+
+    // Parse command-line arguments
+    for (int i = 1; i < argc; ) {
+        if (strcmp(argv[i], "--dll") == 0) {
+            if (i + 1 < argc) {
+                char absolutePath[MAX_PATH];
+                if (GetFullPathNameA(argv[i + 1], MAX_PATH, absolutePath, NULL)) {
+                    dllPath = absolutePath;
+                } else {
+                    dllPath = argv[i + 1];
+                }
+                i += 2;
+            } else {
+                cerr << "Error: Missing argument for --dll" << endl;
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--log") == 0) {
+            if (i + 1 < argc) {
+                char absolutePath[MAX_PATH];
+                if (GetFullPathNameA(argv[i + 1], MAX_PATH, absolutePath, NULL)) {
+                    logFilePath = absolutePath;
+                } else {
+                    logFilePath = argv[i + 1];
+                }
+                // Create directory structure if needed
+                char dirPath[MAX_PATH];
+                strncpy_s(dirPath, logFilePath.c_str(), MAX_PATH);
+                PathRemoveFileSpecA(dirPath);
+                if (dirPath[0] != '\0' && GetFileAttributesA(dirPath) == INVALID_FILE_ATTRIBUTES) {
+                    SHCreateDirectoryExA(NULL, dirPath, NULL);
+                }
+                i += 2;
+            } else {
+                cerr << "Error: Missing argument for --log" << endl;
+                return 1;
+            }
+        } else {
+            cerr << "Error: Unknown argument " << argv[i] << endl;
+            return 1;
+        }
+    }
     // Initialize GDI+
     GdiplusStartupInput gdiplusStartupInput;
     ULONG_PTR gdiplusToken;
