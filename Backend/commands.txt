@@ -3,4 +3,8 @@ gcc -m32 BackendTwainApp.cpp -o scanner.exe -static -lstdc++ -lgdiplus -lws2_32 
 
 gcc -m32 -c -fPIC BackendTwainApp.cpp -o object.o -static -lstdc++ -lgdiplus -lws2_32 -ldbghelp -lgdi32 -lshlwapi -lole32 -IC:\Users\himanshuy.nisg\Documents\ECMP\ScannerPOC\twain_code\include
 gcc -m32 -shared -o scannerservice.dll object.o -Wl,--out-implib,libscannerservice.a -lstdc++ -lgdiplus -lws2_32 -ldbghelp -lgdi32 -lshlwapi -lole32
-gcc -m32 -shared -o scannerservice.dll object.o -lstdc++ -lgdiplus -lws2_32 -ldbghelp -lgdi32 -lshlwapi -lole32
+gcc -m32 -shared -o scannerservice.dll object.o --static -lstdc++ -lgdiplus -lws2_32 -ldbghelp -lgdi32 -lshlwapi -lole32
+link /DLL /DEF:scannerservice.def your_object_files.obj
+gcc -m32 -shared -o scannerservice.dll object.o scannerservice.def -Wl,--out-implib,libscannerservice.a --static -lstdc++ -lgdiplus -lws2_32 -ldbghelp -lgdi32 -lshlwapi -lole32
+
+gcc -m32 test.cpp -o test.exe -static -lstdc++ -lgdiplus -lws2_32 -ldbghelp -lgdi32 -lshlwapi -lole32 

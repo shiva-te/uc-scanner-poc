@@ -18,6 +18,8 @@
 #include <dbghelp.h>
 #include <shlwapi.h>
 #include <shlobj.h>
+#include <atomic>
+#include <thread>
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "dbghelp.lib")
@@ -29,8 +31,21 @@
 using namespace std;
 using namespace Gdiplus;
 
+std::atomic<bool> g_bRunning{false};
+HANDLE g_hStopEvent = nullptr;
+HANDLE g_hPipe = INVALID_HANDLE_VALUE;
+std::thread g_serviceThread;
+ULONG_PTR g_gdiplusToken = 0;
+void ServiceLoop();
 std::string dllPath = ".\\dlls\\twain32\\TWAINDSM.dll";
 std::string logFilePath = "scan.log";
+
+// Exported API
+extern "C" __declspec(dllexport)
+DWORD __stdcall StartServiceModule(const char* dllPath, const char* logPath);
+
+extern "C" __declspec(dllexport)
+void __stdcall StopServiceModule();
 
 // Logging levels
 enum LogLevel { LL_INFO, LL_WARN, LL_ERROR, LL_DEBUG };
@@ -479,7 +494,7 @@ bool initializeTwain() {
         logJson(LL_DEBUG, "Window created: 0x" + 
             to_string(reinterpret_cast<uintptr_t>(g_hHiddenWnd)), __FILE__, __LINE__);
     }
-
+    logJson(LL_DEBUG,"Dll path is "+dllPath, __FILE__,__LINE__);
     hTwainDLL = LoadLibraryA(dllPath.c_str());
     if (!hTwainDLL) {
         logJson(LL_ERROR, "Failed to load TWAIN DSM", __FILE__, __LINE__);
@@ -575,9 +590,15 @@ bool processClient(HANDLE hPipe) {
     char buffer[BUFFER_SIZE];
     DWORD bytesRead, bytesWritten;
     bool exitServer = false;
-    while (true) {
-        if (!ReadFile(hPipe, buffer, BUFFER_SIZE - 1, &bytesRead, NULL) || bytesRead == 0)
+    while (g_bRunning) {
+        if (!ReadFile(hPipe, buffer, BUFFER_SIZE - 1, &bytesRead, nullptr)) {
+            if (GetLastError() == ERROR_BROKEN_PIPE) {
+                logJson(LL_INFO, "Client disconnected", __FILE__, __LINE__);
+            } else {
+                logJson(LL_ERROR, "ReadFile failed", __FILE__, __LINE__);
+            }
             break;
+        }
         buffer[bytesRead] = '\0';
         std::string commandLine = trim(std::string(buffer));
         logJson(LL_INFO, "Received command: " + commandLine, __FILE__, __LINE__);
@@ -665,61 +686,60 @@ bool processClient(HANDLE hPipe) {
     return exitServer;
 }
 
-int main(int argc, char* argv[]) {
+int main() {
+    return 0;
+}
 
-    // Parse command-line arguments
-    for (int i = 1; i < argc; ) {
-        if (strcmp(argv[i], "--dll") == 0) {
-            if (i + 1 < argc) {
-                char absolutePath[MAX_PATH];
-                if (GetFullPathNameA(argv[i + 1], MAX_PATH, absolutePath, NULL)) {
-                    dllPath = absolutePath;
-                } else {
-                    dllPath = argv[i + 1];
-                }
-                i += 2;
-            } else {
-                cerr << "Error: Missing argument for --dll" << endl;
-                return 1;
-            }
-        } else if (strcmp(argv[i], "--log") == 0) {
-            if (i + 1 < argc) {
-                char absolutePath[MAX_PATH];
-                if (GetFullPathNameA(argv[i + 1], MAX_PATH, absolutePath, NULL)) {
-                    logFilePath = absolutePath;
-                } else {
-                    logFilePath = argv[i + 1];
-                }
-                // Create directory structure if needed
-                char dirPath[MAX_PATH];
-                strncpy_s(dirPath, logFilePath.c_str(), MAX_PATH);
-                PathRemoveFileSpecA(dirPath);
-                if (dirPath[0] != '\0' && GetFileAttributesA(dirPath) == INVALID_FILE_ATTRIBUTES) {
-                    SHCreateDirectoryExA(NULL, dirPath, NULL);
-                }
-                i += 2;
-            } else {
-                cerr << "Error: Missing argument for --log" << endl;
-                return 1;
-            }
-        } else {
-            cerr << "Error: Unknown argument " << argv[i] << endl;
-            return 1;
-        }
+
+
+DWORD __stdcall StartServiceModule(const char* dllPath, const char* logPath) {
+    if (g_bRunning) return ERROR_SERVICE_ALREADY_RUNNING;
+    
+    // Copy paths
+    ::dllPath = dllPath ? dllPath : ".\\dlls\\twain32\\TWAINDSM.dll";
+    logFilePath = logPath ? logPath : "scan.log";
+    
+    g_hStopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+    if (!g_hStopEvent) return GetLastError();
+
+    g_bRunning = true;
+    g_serviceThread = std::thread(ServiceLoop);
+    return ERROR_SUCCESS;
+}
+
+void __stdcall StopServiceModule() {
+    if (!g_bRunning) return;
+    
+    g_bRunning = false;
+    SetEvent(g_hStopEvent);
+
+    if (g_serviceThread.joinable()) {
+        g_serviceThread.join();
     }
-    // Initialize GDI+
+
+    if (g_hStopEvent) {
+        CloseHandle(g_hStopEvent);
+        g_hStopEvent = nullptr;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Service Loop
+// -----------------------------------------------------------------------------
+
+void ServiceLoop() {
     GdiplusStartupInput gdiplusStartupInput;
     ULONG_PTR gdiplusToken;
     if (GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, NULL) != Ok) {
         logJson(LL_ERROR, "GDI+ initialization failed.", __FILE__, __LINE__);
-        return 1;
+        return;
     }
     // Create hidden window for TWAIN message pump
     g_hHiddenWnd = CreateHiddenWindow();
     if (!g_hHiddenWnd) {
         logJson(LL_ERROR, "Failed to create hidden window.", __FILE__, __LINE__);
         GdiplusShutdown(gdiplusToken);
-        return 1;
+        return;
     }
     // Initialize symbol handler for stack traces
     if (!SymInitialize(GetCurrentProcess(), NULL, TRUE)) {
@@ -730,41 +750,63 @@ int main(int argc, char* argv[]) {
         logJson(LL_ERROR, "TWAIN initialization failed.", __FILE__, __LINE__);
         DestroyWindow(g_hHiddenWnd);
         GdiplusShutdown(gdiplusToken);
-        return 1;
+        return;
     }
+
+    SECURITY_ATTRIBUTES sa;
+    SECURITY_DESCRIPTOR sd;
+    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+    SetSecurityDescriptorDacl(&sd, TRUE, NULL, FALSE);
+    
+    sa.nLength = sizeof(SECURITY_ATTRIBUTES);
+    sa.lpSecurityDescriptor = &sd;
+    sa.bInheritHandle = FALSE;
     logJson(LL_INFO, "Connected to scanner service", __FILE__, __LINE__);
     logJson(LL_INFO, "Named Pipe Server starting on " PIPE_NAME, __FILE__, __LINE__);
-    bool shutdownServer = false;
-    while (!shutdownServer) {
-        HANDLE hPipe = CreateNamedPipeA(
+
+    while (g_bRunning) {
+        HANDLE g_hPipe = CreateNamedPipeA(
             PIPE_NAME,
             PIPE_ACCESS_DUPLEX,
             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-            PIPE_UNLIMITED_INSTANCES,
+            1,
             BUFFER_SIZE,
             BUFFER_SIZE,
             0,
             NULL);
-        if (hPipe == INVALID_HANDLE_VALUE) {
+        if (g_hPipe == INVALID_HANDLE_VALUE) {
             logJson(LL_ERROR, "CreateNamedPipe failed", __FILE__, __LINE__);
             break;
         }
         logJson(LL_INFO, "Waiting for client connection...", __FILE__, __LINE__);
-        BOOL connected = ConnectNamedPipe(hPipe, NULL) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
+        BOOL connected = ConnectNamedPipe(g_hPipe, NULL) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
         if (connected) {
             logJson(LL_INFO, "Client connected.", __FILE__, __LINE__);
-            shutdownServer = processClient(hPipe);
+             processClient(g_hPipe);
         } else {
             logJson(LL_WARN, "Failed to connect to client.", __FILE__, __LINE__);
         }
-        DisconnectNamedPipe(hPipe);
-        CloseHandle(hPipe);
+        DisconnectNamedPipe(g_hPipe);
+        CloseHandle(g_hPipe);
     }
+    
     cleanupTwain(true);
-    DestroyWindow(g_hHiddenWnd);
-    GdiplusShutdown(gdiplusToken);
-    logJson(LL_INFO, "Server shutting down.", __FILE__, __LINE__);
+    
+    if (g_hHiddenWnd) {
+        DestroyWindow(g_hHiddenWnd);
+        g_hHiddenWnd = nullptr;
+    }
+    
+    if (g_gdiplusToken) {
+        GdiplusShutdown(g_gdiplusToken);
+        g_gdiplusToken = 0;
+    }
+    
+    if (g_hPipe != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_hPipe);
+        g_hPipe = INVALID_HANDLE_VALUE;
+    }
+    logJson(LL_INFO, "Service stopped cleanly", __FILE__, __LINE__);
     SymCleanup(GetCurrentProcess());
-    return 0;
+    return;
 }
-

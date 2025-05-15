@@ -1,0 +1,5 @@
+LIBRARY "scannerservice"
+EXPORTS
+    StartServiceModule @1
+    StopServiceModule @2
+
