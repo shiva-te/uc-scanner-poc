@@ -34,7 +34,6 @@ using namespace Gdiplus;
 std::atomic<bool> g_bRunning{false};
 HANDLE g_hStopEvent = nullptr;
 HANDLE g_hPipe = INVALID_HANDLE_VALUE;
-std::thread g_serviceThread;
 ULONG_PTR g_gdiplusToken = 0;
 void ServiceLoop();
 std::string dllPath = ".\\dlls\\twain32\\TWAINDSM.dll";
@@ -692,19 +691,38 @@ int main() {
 
 
 
-DWORD __stdcall StartServiceModule(const char* dllPath, const char* logPath) {
-    if (g_bRunning) return ERROR_SERVICE_ALREADY_RUNNING;
+DWORD __stdcall StartServiceModule(const char* inDllPath, const char* inLogPath) {
+    try {
+        if (!inDllPath || !*inDllPath) {
+            logJson(LL_ERROR, "DLL path is empty or null", __FILE__, __LINE__);
+            return ERROR_INVALID_PARAMETER;
+        }
+        if (!inLogPath || !*inLogPath) {
+            logJson(LL_ERROR, "Log path is empty or null", __FILE__, __LINE__);
+            return ERROR_INVALID_PARAMETER;
+        }
+        if (g_bRunning) return ERROR_SERVICE_ALREADY_RUNNING;
     
-    // Copy paths
-    ::dllPath = dllPath ? dllPath : ".\\dlls\\twain32\\TWAINDSM.dll";
-    logFilePath = logPath ? logPath : "scan.log";
-    
-    g_hStopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
-    if (!g_hStopEvent) return GetLastError();
+        dllPath = std::string(inDllPath);
+        logFilePath = std::string(inLogPath);
+        
+        g_hStopEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+        if (!g_hStopEvent){
+            logJson(LL_ERROR, "Failed to create stop event", __FILE__, __LINE__);
+            return GetLastError();
+        } 
 
-    g_bRunning = true;
-    g_serviceThread = std::thread(ServiceLoop);
-    return ERROR_SUCCESS;
+        g_bRunning = true;
+        ServiceLoop();
+        return ERROR_SUCCESS;
+
+    } catch (const std::exception &e) {
+        logJson(LL_ERROR, std::string("Exception in StartServiceModule: ") + e.what(), __FILE__, __LINE__);
+        return ERROR_SERVICE_REQUEST_TIMEOUT;
+    } catch (...) {
+        logJson(LL_ERROR, "Unknown exception in StartServiceModule", __FILE__, __LINE__);
+        return ERROR_SERVICE_REQUEST_TIMEOUT;
+    }
 }
 
 void __stdcall StopServiceModule() {
@@ -712,10 +730,6 @@ void __stdcall StopServiceModule() {
     
     g_bRunning = false;
     SetEvent(g_hStopEvent);
-
-    if (g_serviceThread.joinable()) {
-        g_serviceThread.join();
-    }
 
     if (g_hStopEvent) {
         CloseHandle(g_hStopEvent);
